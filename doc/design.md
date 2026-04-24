@@ -2,11 +2,12 @@
 
 ## 1. 目的
 
-2 つの 256bit ビット列配列 `A` と `B` を入力として、各要素間の距離をコストに変換し、割当問題として最適なマッチングを求める Python ライブラリを提供する。
+システムにインストール済みの SimHash256 ライブラリで生成した 256bit ハッシュ値配列 `A` と `B` を入力として、各要素間の距離をコストに変換し、割当問題として最適なマッチングを求める Python ライブラリを提供する。
 
 本ライブラリは以下を満たす。
 
 - 256bit ビット列を安全に受け取れる
+- ハッシュ値の生成処理を SimHash256 ライブラリに委譲できる
 - 配列サイズが異なる場合にも扱える
 - 総コスト最小の 1 対 1 マッチングを返せる
 - 将来的に距離関数やソルバを差し替えられる
@@ -15,8 +16,8 @@
 
 ## 2. 想定ユースケース
 
-- SimHash / fingerprint / ハッシュ値同士の対応付け
-- 2 群の候補集合から総ハミング距離最小の対応を求める
+- SimHash256 で生成した fingerprint / ハッシュ値同士の対応付け
+- 2 群の候補集合から SimHash256 の距離に基づく総コスト最小の対応を求める
 - 片側の要素数が多い場合でも、未割当要素を明示したい
 
 ---
@@ -25,8 +26,10 @@
 
 ### 3.1 初版で対応する内容
 
+- SimHash256 による 256bit ハッシュ値生成
 - 256bit ビット列の入力受理
-- ハミング距離に基づくコスト計算
+- SimHash256 の距離計算に基づくコスト計算
+- 類似度閾値によるマッチ結果の後段フィルタ
 - 割当問題ソルバによる最適マッチング
 - 配列サイズ不一致時の未割当要素の返却
 - Python ライブラリとしての API 提供
@@ -42,12 +45,12 @@
 
 ## 4. 用語
 
-| 用語 | 意味 |
-| --- | --- |
-| bit vector | 256bit のビット列 |
-| cost | 2 要素間の距離。初版ではハミング距離 |
-| match | 1 対 1 で対応付けられた要素対 |
-| unmatched | 対応相手を持たない要素 |
+| 用語       | 意味                                                     |
+| ---------- | -------------------------------------------------------- |
+| bit vector | 256bit のビット列                                        |
+| cost       | 2 要素間の距離。初版では SimHash256 ライブラリが返す距離 |
+| match      | 1 対 1 で対応付けられた要素対                            |
+| unmatched  | 対応相手を持たない要素                                   |
 
 ---
 
@@ -71,7 +74,7 @@
 理由:
 
 - 256bit を過不足なく保持できる
-- XOR と `bit_count()` によるハミング距離計算が簡潔
+- SimHash256 の入出力と相互変換しやすい
 - `bytes` / 2 進文字列 / 16 進文字列からの変換が容易
 
 ### 5.3 バリデーション
@@ -89,12 +92,22 @@
 
 ## 6. コスト関数
 
+### 6.0 外部依存
+
+ハッシュ値の生成と要素間距離の計算には、システムにインストール済みの SimHash256 ライブラリを使用する。
+
+- ハッシュ生成: 入力データから 256bit ハッシュ値を得る処理は SimHash256 に委譲する
+- 距離計算: 2 つのハッシュ値の距離は SimHash256 の提供 API を通して取得する
+- 類似度計算: 最終マッチ候補の妥当性判定は SimHash256 の `similarity()` を通して取得する
+
+本ライブラリは、SimHash256 が返した 256bit ハッシュ値と距離を Hungarian ベースの割当に接続する責務を持つ。
+
 ### 6.1 初期実装
 
-コストは 2 要素 `x`, `y` に対して以下とする。
+コストは 2 要素 `x`, `y` に対して SimHash256 ライブラリが返す距離とする。
 
 ```python
-cost(x, y) = (x ^ y).bit_count()
+cost(x, y) = simhash256_distance(x, y)
 ```
 
 結果の範囲は `0..256`。
@@ -107,7 +120,7 @@ cost(x, y) = (x ^ y).bit_count()
 CostFunction = Callable[[int, int], int | float]
 ```
 
-これにより、将来的に重み付き距離やドメイン固有スコアへ拡張できる。
+デフォルト実装は SimHash256 を呼び出すラッパにし、これにより将来的に重み付き距離やドメイン固有スコアへ拡張できる。
 
 ---
 
@@ -137,6 +150,19 @@ CostFunction = Callable[[int, int], int | float]
   - 実要素をダミーへ割り当てた場合、その要素は未割当として扱う
 
 この設計により、サイズ差の吸収だけでなく「コストが高すぎる相手とは無理に組ませない」動作に拡張できる。
+
+### 7.3 類似度閾値による後段フィルタ
+
+`similarity_threshold` を任意オプションとして受け付ける。
+
+- `similarity_threshold is None`:
+  - ソルバが返したマッチ結果をそのまま採用する
+- `similarity_threshold is not None`:
+  - 最終的に得られた各 `pair` に対して SimHash256 の `similarity()` を呼ぶ
+  - `similarity(left_i, right_j) <= similarity_threshold` の組は不採用とする
+  - 不採用になった `left_i`, `right_j` はそれぞれ `unmatched_left`, `unmatched_right` に移す
+
+この閾値判定はコスト行列の生成時ではなく、Hungarian による最適割当の後に適用する。
 
 ---
 
@@ -175,7 +201,18 @@ class AssignmentSolver(Protocol):
 
 ## 9. 公開 API 設計
 
-### 9.1 メイン関数
+### 9.1 ハッシュ生成補助関数
+
+マッチング前処理として、SimHash256 を用いたハッシュ生成ラッパを提供する。
+
+```python
+def generate_simhash256(value: str | bytes) -> int:
+    ...
+```
+
+この関数は、システム導入済みの SimHash256 ライブラリを呼び出し、戻り値を本ライブラリ内部表現である `int` に正規化して返す。
+
+### 9.2 メイン関数
 
 ```python
 def match_bit_vectors(
@@ -183,12 +220,13 @@ def match_bit_vectors(
     right: Sequence[BitVectorInput],
     *,
     unmatch_cost: int | float | None = None,
+    similarity_threshold: float | None = None,
     cost_fn: CostFunction | None = None,
 ) -> MatchResult:
     ...
 ```
 
-### 9.2 戻り値
+### 9.3 戻り値
 
 ```python
 @dataclass(frozen=True)
@@ -206,20 +244,27 @@ class MatchResult:
     total_cost: int | float
 ```
 
-### 9.3 API 意図
+### 9.4 API 意図
 
 - インデックスベースで返すことで、元データを失わない
+- ハッシュ生成とマッチングを分離し、既存のハッシュ値入力にも対応しやすくする
+- 類似度閾値は最終マッチ結果の採否判定にだけ使い、割当最適化のコストとは分離する
 - `pairs` は入力順ではなく、解として得られた対応の集合
 - 利用者側で元要素を参照しやすい
 
-### 9.4 使用例
+### 9.5 使用例
 
 ```python
-from hangarian import match_bit_vectors
+from hangarian import generate_simhash256, match_bit_vectors
 
 result = match_bit_vectors(
-    left=["0f" * 32, "f0" * 32],
-    right=["00" * 32, "ff" * 32, "0f" * 32],
+    left=[generate_simhash256("left-1"), generate_simhash256("left-2")],
+    right=[
+        generate_simhash256("right-1"),
+        generate_simhash256("right-2"),
+        generate_simhash256("right-3"),
+    ],
+    similarity_threshold=0.8,
 )
 
 print(result.pairs)
@@ -236,6 +281,7 @@ print(result.total_cost)
 src/hangarian/
   __init__.py
   api.py
+  hash.py
   normalize.py
   distance.py
   matrix.py
@@ -246,37 +292,41 @@ src/hangarian/
 
 ### 10.1 各モジュールの責務
 
-| モジュール | 責務 |
-| --- | --- |
-| `api.py` | 公開 API の受け口 |
-| `normalize.py` | 入力値を 256bit 整数へ正規化 |
-| `distance.py` | ハミング距離などのコスト関数 |
-| `matrix.py` | コスト行列生成、ダミー追加 |
-| `solver.py` | ソルバ抽象と SciPy 実装 |
-| `result.py` | `MatchPair`, `MatchResult` 定義 |
-| `exceptions.py` | 入力不正やソルバ依存例外 |
+| モジュール      | 責務                                                                |
+| --------------- | ------------------------------------------------------------------- |
+| `api.py`        | 公開 API の受け口                                                   |
+| `hash.py`       | SimHash256 を使ったハッシュ生成ラッパ                               |
+| `normalize.py`  | 入力値を 256bit 整数へ正規化し、SimHash256 と接続しやすい形へ整える |
+| `distance.py`   | SimHash256 を利用した距離計算・類似度計算ラッパ、および追加コスト関数 |
+| `matrix.py`     | コスト行列生成、ダミー追加                                          |
+| `solver.py`     | ソルバ抽象と SciPy 実装                                             |
+| `result.py`     | `MatchPair`, `MatchResult` 定義                                     |
+| `exceptions.py` | 入力不正やソルバ依存例外                                            |
 
 ---
 
 ## 11. 処理フロー
 
-1. `left`, `right` を受け取る
-2. 各要素を 256bit 整数へ正規化する
-3. `cost_fn` に基づいてコスト行列を構築する
-4. `unmatch_cost` の有無に応じて矩形のまま解くか、ダミーで正方化する
-5. ソルバを実行する
-6. ダミーとの対応を未割当へ振り分ける
-7. `MatchResult` を返す
+1. 必要に応じて `generate_simhash256()` で入力データから 256bit ハッシュ値を生成する
+2. `left`, `right` を受け取る
+3. 各要素を 256bit 整数へ正規化する
+4. `cost_fn` に基づいて SimHash256 の距離を使ったコスト行列を構築する
+5. `unmatch_cost` の有無に応じて矩形のまま解くか、ダミーで正方化する
+6. ソルバを実行する
+7. ダミーとの対応を未割当へ振り分ける
+8. `similarity_threshold` が指定されていれば、残った各ペアに SimHash256 の `similarity()` を適用して閾値以下のペアを未割当に振り分ける
+9. 閾値適用後の `pairs` から `total_cost` を再集計する
+10. `MatchResult` を返す
 
 ---
 
 ## 12. 例外設計
 
-| 例外名 | 用途 |
-| --- | --- |
-| `InvalidBitVectorError` | 入力の形式や長さが不正 |
-| `EmptyInputError` | 両側空配列など、扱い方を明示したい場合 |
-| `SolverUnavailableError` | SciPy 未導入などでソルバが使えない |
+| 例外名                   | 用途                                   |
+| ------------------------ | -------------------------------------- |
+| `InvalidBitVectorError`  | 入力の形式や長さが不正                 |
+| `EmptyInputError`        | 両側空配列など、扱い方を明示したい場合 |
+| `SolverUnavailableError` | SciPy 未導入などでソルバが使えない     |
 
 ### 12.1 空配列の扱い
 
@@ -284,6 +334,10 @@ src/hangarian/
 - 片側のみ空:
   - `pairs = []`
   - 非空側の全インデックスを `unmatched_*` に入れる
+  - `total_cost = 0`
+- 閾値適用で全ペアが不採用になった場合:
+  - `pairs = []`
+  - すべての採用候補インデックスを `unmatched_*` に入れる
   - `total_cost = 0`
 
 この挙動は例外より結果返却のほうが利用しやすいため、正常系として扱う。
@@ -299,11 +353,15 @@ src/hangarian/
   - 異サイズ
   - 完全一致
   - 全ビット反転
+  - SimHash256 ラッパ経由で生成したハッシュ値
+  - `similarity_threshold` 未指定時は通常の割当結果になる
 - 異常入力
   - 桁不足 / 桁超過
   - 不正文字
   - 範囲外整数
 - `unmatch_cost` 指定時の未割当
+- `similarity_threshold` 指定時に閾値以下のペアが未割当へ移ること
+- `similarity(left_i, right_j) == similarity_threshold` の境界条件
 - 空配列
 - 戻り値の `total_cost` 整合性
 
@@ -325,11 +383,12 @@ src/hangarian/
 ## 15. 初版実装ステップ
 
 1. 入力正規化と例外定義
-2. ハミング距離関数実装
-3. コスト行列生成
-4. ソルバラッパ実装
-5. `match_bit_vectors()` 実装
-6. 異サイズ・空配列・異常入力を含むテスト追加
+2. SimHash256 を使ったハッシュ生成ラッパ実装
+3. SimHash256 を使った距離関数・類似度関数実装
+4. コスト行列生成
+5. ソルバラッパ実装
+6. `match_bit_vectors()` へ `similarity_threshold` 後段フィルタを実装
+7. 異サイズ・空配列・閾値境界・異常入力を含むテスト追加
 
 ---
 
@@ -338,9 +397,10 @@ src/hangarian/
 初版は以下の方針とする。
 
 - 内部表現は Python `int`
-- 距離はハミング距離
+- ハッシュ値の生成と距離計算はシステム導入済みの SimHash256 を利用する
 - サイズ不一致は標準対応
 - 未割当許容のため `unmatch_cost` を将来互換を保ったまま API に含める
+- `similarity_threshold` は最終マッチ結果に対する後段フィルタとして扱う
 - ソルバは抽象化し、初版は SciPy バックエンドを採用する
 
-この構成により、まずは小さく安定した実装を作りつつ、後から純粋な Hungarian 実装や追加距離関数へ拡張しやすい。
+この構成により、ハッシュ生成と類似度距離の責務を SimHash256 に集約しつつ、割当最適化と最終採否判定を分離したまま、後から純粋な Hungarian 実装や追加距離関数へ拡張しやすい。
